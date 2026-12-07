@@ -20,6 +20,7 @@ import urllib.request
 import json
 import re
 import tempfile
+import textInfos
 
 addonHandler.initTranslation()
 log = logHandler.log
@@ -202,6 +203,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self._buffer = []        
         self._origUpdate = None
         self._hooked = False
+        # 移動追蹤：使用者移到下一個項目時，就算點字跟上一幀一樣也要記錄
+        self._origMoveMethods = {}
+        self._moved = False
+        self._forceNext = False
+        self._lastKey = None
         self._hookBraille()
         self._buildMenu()
         log.info("[brailleExport] loaded OK (Default: Clipboard)")
@@ -228,15 +234,81 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 handler._beExportHooked = True
                 self._hookType = "update"
                 self._hooked = True
+            if self._hooked:
+                self._hookMoveMethods(handler)
         except Exception as e:
             log.error(f"[brailleExport] hookBraille error: {e}")
+
+    # 代表「使用者移動了位置」的點字處理器方法。游標閃爍不會經過這些方法。
+    _MOVE_METHODS = (
+        "handleCaretMove", "handleReviewMove", "handleGainFocus",
+        "scrollForward", "scrollBack", "routeTo",
+    )
+
+    def _hookMoveMethods(self, handler):
+        for name in self._MOVE_METHODS:
+            orig = getattr(handler, name, None)
+            if orig is None or name in self._origMoveMethods:
+                continue
+            self._origMoveMethods[name] = orig
+            setattr(handler, name, self._makeMoveWrapper(orig))
+        # _writeCells 模式下另外包 update：移動後的第一次重畫才強制記錄
+        if self._hookType == "writeCells" and self._origUpdate is None and hasattr(handler, "update"):
+            self._origUpdate = handler.update
+            handler.update = self._markedUpdate
+
+    def _makeMoveWrapper(self, orig):
+        def wrapper(*args, **kwargs):
+            if self._recording:
+                self._moved = True
+            return orig(*args, **kwargs)
+        return wrapper
+
+    @staticmethod
+    def _positionKey():
+        """游標（瀏覽模式的游標，或檢閱游標）所在那一行的位置；取不到時傳回 None。"""
+        try:
+            try:
+                info = api.getCaretPosition()
+            except Exception:
+                info = api.getReviewPosition()
+            info = info.copy()
+            info.expand(textInfos.UNIT_LINE)
+            return (id(info.obj), info.bookmark)
+        except Exception:
+            return None
+
+    def _takeMove(self):
+        """有移動、而且游標換到別行（或取不到位置）時傳回 True。
+        在最後一行再按往下鍵，NVDA 也會通知游標移動，但位置沒變，不該再記一次。"""
+        if not self._moved:
+            return False
+        self._moved = False
+        key = self._positionKey()
+        if key is not None and key == self._lastKey:
+            return False
+        self._lastKey = key
+        return True
+
+    def _markedUpdate(self, *args, **kwargs):
+        if self._takeMove():
+            self._forceNext = True
+        try:
+            return self._origUpdate(*args, **kwargs)
+        finally:
+            self._forceNext = False
 
     def _ensureHook(self):
         if not self._hooked:
             self._hookBraille()
 
-    def _process_new_frame(self, cl):
+    def _process_new_frame(self, cl, force=False):
         if not self._buffer:
+            self._buffer.append(cl)
+            return
+
+        # 移動後的第一次重畫：相鄰兩項點字相同（例如兩個一樣的算式）也要各記一次
+        if force:
             self._buffer.append(cl)
             return
 
@@ -257,16 +329,32 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
     def _hookedWriteCells(self, cells):
         if self._recording and cells:
-            self._process_new_frame(list(cells))
+            force = self._forceNext
+            self._forceNext = False
+            self._process_new_frame(self._cellsWithoutCursor(cells), force=force)
         self._origWriteCells(cells)
 
-    def _hookedUpdate(self):
-        self._origUpdate()
+    @staticmethod
+    def _cellsWithoutCursor(cells):
+        """寫到顯示器的點字含游標（游標點會隨閃爍變化）；改用點字緩衝區本身的內容，裡面沒有游標。
+        不用把第 7、8 點全部濾掉，8 點點字的內容不受影響。"""
+        cl = list(cells)
+        try:
+            base = list(braille.handler.buffer.windowBrailleCells)
+            if base and len(base) <= len(cl):
+                return base + [0] * (len(cl) - len(base))
+        except Exception:
+            pass
+        return cl
+
+    def _hookedUpdate(self, *args, **kwargs):
+        force = self._takeMove()
+        self._origUpdate(*args, **kwargs)
         if self._recording:
             try:
                 cl = list(braille.handler.buffer.windowBrailleCells)
                 if cl:
-                    self._process_new_frame(cl)
+                    self._process_new_frame(cl, force=force)
             except Exception:
                 pass
 
@@ -279,9 +367,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 if hasattr(self, "_origWriteCells") and self._origWriteCells:
                     handler._writeCells = self._origWriteCells
                     self._origWriteCells = None
-                elif self._origUpdate:
+                if self._origUpdate:
                     handler.update = self._origUpdate
                     self._origUpdate = None
+                for name, orig in self._origMoveMethods.items():
+                    setattr(handler, name, orig)
+                self._origMoveMethods.clear()
                 handler._beExportHooked = False
             self._hooked = False
         except Exception as e:
@@ -389,6 +480,17 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
     def _beginRecordingNow(self):
         self._buffer.clear()
+        self._moved = False
+        self._forceNext = False
+        self._lastKey = self._positionKey()
+        # 先記下目前顯示的內容（主畫面，不是「開始錄製」那則訊息）。
+        # 不然第一項要等畫面有變化才會記到，使用者直接往下移時第一項就漏掉了。
+        try:
+            cl = list(braille.handler.mainBuffer.windowBrailleCells)
+            if any(cl):
+                self._buffer.append(cl)
+        except Exception:
+            pass
         self._recording = True
         log.info("[brailleExport] recording started")
 
@@ -427,8 +529,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         for frame in frames:
             raw = cells_to_unicode(frame) if fmt == "unicode" else cells_to_brf(frame)
             for i in range(0, max(len(raw), 1), cells_per_line):
-                chunk = raw[i:i + cells_per_line]
-                if chunk.strip("\u2800 "):
+                # \u884c\u5c3e\u7684\u7a7a\u767d\u65b9\uff08\u986f\u793a\u5668\u6c92\u7528\u5230\u7684\u683c\u5b50\uff09\u53bb\u6389
+                chunk = raw[i:i + cells_per_line].rstrip("\u2800 ")
+                if chunk:
                     lines.append(chunk)
         return "\n".join(lines) + "\n"
 
